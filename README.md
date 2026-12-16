@@ -120,6 +120,19 @@ modbus write 192.168.1.10 40001 100 200 300
 modbus write 192.168.1.10 1 1 --type coil
 ```
 
+### `modbus map` -- Read a device from a register map
+
+Reads every register of an [mbmap](https://github.com/nobrega8/mbmap-library) v2 file (an open JSON register map; the library has maps for about 840 devices) and shows names, decoded values and units. The slave ID defaults to the map's `unit_id`.
+
+```bash
+modbus map 192.168.1.10 meter.mbmap.json
+
+# Only one group, as JSON
+modbus map 192.168.1.10 meter.mbmap.json --group Measurements --json
+```
+
+Types, byte and word order, scale, offset, bit fields, enum labels and `scale_factor` are applied. Each register is its own request, so one that fails shows as an error row and the exit code is 2. Registers with `parts` are not read.
+
 ### `modbus scan` -- Find active devices
 
 ```bash

@@ -11,6 +11,7 @@ from rich.panel import Panel
 from rich.text import Text
 from rich.progress import Progress, SpinnerColumn, BarColumn, TextColumn, TimeElapsedColumn
 
+from . import mbmap as mbmap_file
 from .theme import console, banner, connection_header, error_panel, success_panel, value_bar
 
 # ---------------------------------------------------------------------------
@@ -122,6 +123,7 @@ def cli(ctx):
       modbus read 192.168.1.10 40001 --count 10
       modbus write 192.168.1.10 40001 1234
       modbus scan 192.168.1.10
+      modbus map 192.168.1.10 device.mbmap.json
       modbus watch 192.168.1.10 40001 --count 4
     """
     if ctx.invoked_subcommand is None:
@@ -263,6 +265,124 @@ def read(host, address, port, serial, baudrate, slave, count, reg_type, fmt, jso
         padding=(1, 2),
     ))
     console.print()
+
+
+# ---------------------------------------------------------------------------
+# MAP
+# ---------------------------------------------------------------------------
+
+def _read_map_register(client, reg, slave, cache):
+    """Read one mbmap register; returns (raw, error). Results are cached by location."""
+    key = (reg.area, reg.address, reg.count)
+    if key not in cache:
+        try:
+            resp = _read_registers(client, reg.area, reg.address, reg.count, slave, silent=True)
+        except Exception as exc:  # transport errors surface as one row, not a crash
+            cache[key] = (None, str(exc))
+        else:
+            if resp is None:
+                cache[key] = (None, "Modbus error")
+            elif reg.area in ("coil", "discrete"):
+                cache[key] = (resp.bits[0], None)
+            else:
+                cache[key] = (list(resp.registers), None)
+    return cache[key]
+
+
+def _read_map(client, mf, slave, group):
+    """Read and decode the registers of an mbmap file. Returns a list of result dicts."""
+    by_name = {r.name: r for r in mf.registers}
+    cache = {}
+    results = []
+    for reg in mf.registers:
+        if group and reg.group != group:
+            continue
+        item = {"name": reg.name, "group": reg.group, "area": reg.area,
+                "address": reg.address, "unit": reg.unit, "value": None, "error": None}
+        results.append(item)
+        if reg.has_parts:
+            item["error"] = "parts are not read"
+            continue
+        raw, err = _read_map_register(client, reg, slave, cache)
+        if err is None and reg.scale_factor:
+            exp_reg = by_name.get(reg.scale_factor)
+            exp_raw, err = (None, "scale_factor register %r not in the file" % reg.scale_factor)
+            if exp_reg is not None:
+                exp_raw, err = _read_map_register(client, exp_reg, slave, cache)
+            if err is None:
+                try:
+                    exponent = mbmap_file.decode(exp_reg, exp_raw)
+                except Exception:
+                    exponent = None
+                if not isinstance(exponent, int) or isinstance(exponent, bool):
+                    err = "scale_factor register %r is not an integer" % reg.scale_factor
+        if err is not None:
+            item["error"] = err
+            continue
+        item["value"] = mbmap_file.decode(reg, raw, exponent if reg.scale_factor else None)
+    return results
+
+
+@cli.command("map")
+@click.argument("host", default="localhost")
+@click.argument("mapfile", type=click.Path(exists=True, dir_okay=False))
+@click.option("--port", "-p", default=502, help="TCP port (default: 502).")
+@click.option("--serial", "-s", default=None, help="Serial port.")
+@click.option("--baudrate", "-b", default=9600, help="Baud rate (default: 9600).")
+@click.option("--slave", "-u", default=None, type=int, help="Slave/unit ID (default: the map's unit_id, else 1).")
+@click.option("--group", "-g", default=None, help="Only the registers of this group.")
+@click.option("--json", "json_output", is_flag=True, help="Output as JSON.")
+@click.option("--timeout", default=3.0, help="Timeout in seconds (default: 3).")
+def map_cmd(host, mapfile, port, serial, baudrate, slave, group, json_output, timeout):
+    """Read a device with an mbmap register map.
+
+    \b
+    MAPFILE is an mbmap v2 file (https://github.com/nobrega8/mbmap-library).
+    Every register of the map is read with its own request and shown with
+    its name, decoded value and unit.
+
+    \b
+      modbus map 192.168.1.10 meter.mbmap.json
+      modbus map 192.168.1.10 meter.mbmap.json --group Measurements --json
+    """
+    try:
+        mf = mbmap_file.load(mapfile)
+    except mbmap_file.MbmapError as exc:
+        error_panel(str(exc))
+        sys.exit(1)
+    if slave is None:
+        slave = mf.unit_id
+
+    target = serial or f"{host}:{port}"
+    client = _make_client(host, port, serial, baudrate, slave, timeout)
+    try:
+        results = _read_map(client, mf, slave, group)
+    finally:
+        client.close()
+
+    if json_output:
+        click.echo(json.dumps({
+            "target": target, "slave": slave, "vendor": mf.vendor, "model": mf.model,
+            "registers": results,
+        }))
+    else:
+        console.print()
+        table = Table(show_header=True, header_style="bold #00d4aa", border_style="#636e72", row_styles=["", "dim"])
+        table.add_column("Name", style="bold #7c6ff7")
+        table.add_column("Value", style="bold #00d4aa", justify="right", min_width=10)
+        table.add_column("Unit", style="#dfe6e9")
+        table.add_column("Area", style="#dfe6e9")
+        table.add_column("Address", style="#dfe6e9", justify="right")
+        for item in results:
+            shown = f"[red]{item['error']}[/]" if item["error"] else str(item["value"])
+            table.add_row(item["name"], shown, item["unit"], item["area"], str(item["address"]))
+        title = " ".join(x for x in (mf.vendor, mf.model) if x) or "mbmap"
+        console.print(Panel(table, border_style="#636e72", title=f"[bold #00d4aa]{title}[/]",
+                            subtitle=f"[dim]{len(results)} register(s) from {target}, unit {slave}[/]",
+                            padding=(1, 2)))
+        console.print()
+    if any(item["error"] for item in results):
+        sys.exit(2)
 
 
 # ---------------------------------------------------------------------------
